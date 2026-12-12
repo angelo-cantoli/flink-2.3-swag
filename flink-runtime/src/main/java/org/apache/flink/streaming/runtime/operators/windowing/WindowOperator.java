@@ -41,13 +41,30 @@ import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.api.java.tuple.Tuple2;
+import org.apache.flink.api.java.tuple.Tuple5;
 import org.apache.flink.api.java.typeutils.runtime.TupleSerializer;
+import org.apache.flink.efficientswag.AverageAccumulator;
+import org.apache.flink.efficientswag.AverageAggregationFunction;
+import org.apache.flink.efficientswag.Enumerators;
+import org.apache.flink.efficientswag.MedianDoubleHeapAccumulator;
+import org.apache.flink.efficientswag.MedianDoubleHeapAggregationFunction;
+import org.apache.flink.efficientswag.MedianRedBlackAccumulator;
+import org.apache.flink.efficientswag.MedianRedBlackAggregationFunction;
+import org.apache.flink.efficientswag.MedianSkipListAccumulator;
+import org.apache.flink.efficientswag.MedianSkipListAggregationFunction;
+import org.apache.flink.efficientswag.STDAccumulator;
+import org.apache.flink.efficientswag.STDAggregationFunction;
+import org.apache.flink.efficientswag.SumAccumulator;
+import org.apache.flink.efficientswag.SumAggregationFunction;
+import org.apache.flink.efficientswag.VEBAccumulator;
+import org.apache.flink.efficientswag.VEBAggregationFunction;
 import org.apache.flink.metrics.Counter;
 import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.state.DefaultKeyedStateStore;
 import org.apache.flink.runtime.state.KeyedStateBackend;
 import org.apache.flink.runtime.state.VoidNamespace;
 import org.apache.flink.runtime.state.VoidNamespaceSerializer;
+import org.apache.flink.runtime.state.internal.InternalAggregatingState;
 import org.apache.flink.runtime.state.internal.InternalAppendingState;
 import org.apache.flink.runtime.state.internal.InternalListState;
 import org.apache.flink.runtime.state.internal.InternalMergingState;
@@ -61,6 +78,8 @@ import org.apache.flink.streaming.api.operators.OperatorAttributesBuilder;
 import org.apache.flink.streaming.api.operators.Output;
 import org.apache.flink.streaming.api.operators.TimestampedCollector;
 import org.apache.flink.streaming.api.operators.Triggerable;
+import org.apache.flink.streaming.api.windowing.assigners.EfficientSWAGSlidingEventTimeWindows;
+import org.apache.flink.streaming.api.windowing.assigners.EfficientSWAGSlidingProcessingTimeWindows;
 import org.apache.flink.streaming.api.windowing.assigners.GlobalWindows;
 import org.apache.flink.streaming.api.windowing.assigners.MergingWindowAssigner;
 import org.apache.flink.streaming.api.windowing.assigners.WindowAssigner;
@@ -151,6 +170,12 @@ public class WindowOperator<K, IN, ACC, OUT, W extends Window>
 
     /** The state in which the window contents is stored. Each window is a namespace */
     private transient InternalAppendingState<K, W, IN, ACC, ACC> windowState;
+
+    /**
+     * Active EfficientSWAG aggregating state, initialized only when {@link #windowAssigner} is an
+     * EfficientSWAG assigner.
+     */
+    private transient InternalAggregatingState<K, W, IN, ACC, ACC> swagWindowState;
 
     /**
      * The {@link #windowState}, typed to merging state for merging windows. Null if the window
@@ -248,6 +273,15 @@ public class WindowOperator<K, IN, ACC, OUT, W extends Window>
             windowState =
                     (InternalAppendingState<K, W, IN, ACC, ACC>)
                             getOrCreateKeyedState(windowSerializer, windowStateDescriptor);
+        }
+
+        // create (or restore) EfficientSWAG aggregating state only when a SWAG assigner is used
+        AggregatingStateDescriptor<?, ?, ?> swagDescriptor =
+                createSWAGStateDescriptor(windowAssigner);
+        if (swagDescriptor != null) {
+            swagWindowState =
+                    (InternalAggregatingState<K, W, IN, ACC, ACC>)
+                            getOrCreateKeyedState(windowSerializer, swagDescriptor);
         }
 
         // create the typed and helper states for merging windows
@@ -410,8 +444,13 @@ public class WindowOperator<K, IN, ACC, OUT, W extends Window>
                 }
                 isSkippedElement = false;
 
-                windowState.setCurrentNamespace(window);
-                windowState.add(element.getValue());
+                if (swagWindowState != null) {
+                    swagWindowState.setCurrentNamespace(window);
+                    swagWindowState.add(element.getValue());
+                } else {
+                    windowState.setCurrentNamespace(window);
+                    windowState.add(element.getValue());
+                }
 
                 triggerContext.key = key;
                 triggerContext.window = window;
@@ -419,14 +458,22 @@ public class WindowOperator<K, IN, ACC, OUT, W extends Window>
                 TriggerResult triggerResult = triggerContext.onElement(element);
 
                 if (triggerResult.isFire()) {
-                    ACC contents = windowState.get();
-                    if (contents != null) {
-                        emitWindowContents(window, contents);
+                    if (swagWindowState != null) {
+                        emitSWAGContents(window);
+                    } else {
+                        ACC contents = windowState.get();
+                        if (contents != null) {
+                            emitWindowContents(window, contents);
+                        }
                     }
                 }
 
                 if (triggerResult.isPurge()) {
-                    windowState.clear();
+                    if (swagWindowState != null) {
+                        clearSWAGState(window);
+                    } else {
+                        windowState.clear();
+                    }
                 }
                 registerCleanupTimer(window);
             }
@@ -465,26 +512,42 @@ public class WindowOperator<K, IN, ACC, OUT, W extends Window>
                 windowState.setCurrentNamespace(stateWindow);
             }
         } else {
-            windowState.setCurrentNamespace(triggerContext.window);
+            if (swagWindowState != null) {
+                swagWindowState.setCurrentNamespace(triggerContext.window);
+            } else {
+                windowState.setCurrentNamespace(triggerContext.window);
+            }
             mergingWindows = null;
         }
 
         TriggerResult triggerResult = triggerContext.onEventTime(timer.getTimestamp());
 
         if (triggerResult.isFire()) {
-            ACC contents = windowState.get();
-            if (contents != null) {
-                emitWindowContents(triggerContext.window, contents);
+            if (swagWindowState != null) {
+                emitSWAGContents(triggerContext.window);
+            } else {
+                ACC contents = windowState.get();
+                if (contents != null) {
+                    emitWindowContents(triggerContext.window, contents);
+                }
             }
         }
 
         if (triggerResult.isPurge()) {
-            windowState.clear();
+            if (swagWindowState != null) {
+                clearSWAGState(triggerContext.window);
+            } else {
+                windowState.clear();
+            }
         }
 
         if (windowAssigner.isEventTime()
                 && isCleanupTime(triggerContext.window, timer.getTimestamp())) {
-            clearAllState(triggerContext.window, windowState, mergingWindows);
+            if (swagWindowState != null) {
+                clearAllState(triggerContext.window, swagWindowState, mergingWindows);
+            } else {
+                clearAllState(triggerContext.window, windowState, mergingWindows);
+            }
         }
 
         if (mergingWindows != null) {
@@ -512,26 +575,42 @@ public class WindowOperator<K, IN, ACC, OUT, W extends Window>
                 windowState.setCurrentNamespace(stateWindow);
             }
         } else {
-            windowState.setCurrentNamespace(triggerContext.window);
+            if (swagWindowState != null) {
+                swagWindowState.setCurrentNamespace(triggerContext.window);
+            } else {
+                windowState.setCurrentNamespace(triggerContext.window);
+            }
             mergingWindows = null;
         }
 
         TriggerResult triggerResult = triggerContext.onProcessingTime(timer.getTimestamp());
 
         if (triggerResult.isFire()) {
-            ACC contents = windowState.get();
-            if (contents != null) {
-                emitWindowContents(triggerContext.window, contents);
+            if (swagWindowState != null) {
+                emitSWAGContents(triggerContext.window);
+            } else {
+                ACC contents = windowState.get();
+                if (contents != null) {
+                    emitWindowContents(triggerContext.window, contents);
+                }
             }
         }
 
         if (triggerResult.isPurge()) {
-            windowState.clear();
+            if (swagWindowState != null) {
+                clearSWAGState(triggerContext.window);
+            } else {
+                windowState.clear();
+            }
         }
 
         if (!windowAssigner.isEventTime()
                 && isCleanupTime(triggerContext.window, timer.getTimestamp())) {
-            clearAllState(triggerContext.window, windowState, mergingWindows);
+            if (swagWindowState != null) {
+                clearAllState(triggerContext.window, swagWindowState, mergingWindows);
+            } else {
+                clearAllState(triggerContext.window, windowState, mergingWindows);
+            }
         }
 
         if (mergingWindows != null) {
@@ -577,6 +656,94 @@ public class WindowOperator<K, IN, ACC, OUT, W extends Window>
         processContext.window = window;
         userFunction.process(
                 triggerContext.key, window, processContext, contents, timestampedCollector);
+    }
+
+    private static Enumerators.Operator getSWAGOperator(WindowAssigner<?, ?> windowAssigner) {
+        if (windowAssigner instanceof EfficientSWAGSlidingEventTimeWindows) {
+            return ((EfficientSWAGSlidingEventTimeWindows) windowAssigner).getOperationType();
+        } else if (windowAssigner instanceof EfficientSWAGSlidingProcessingTimeWindows) {
+            return ((EfficientSWAGSlidingProcessingTimeWindows) windowAssigner).getOperationType();
+        }
+        return null;
+    }
+
+    private static AggregatingStateDescriptor<?, ?, ?> createSWAGStateDescriptor(
+            WindowAssigner<?, ?> windowAssigner) {
+        Enumerators.Operator op = getSWAGOperator(windowAssigner);
+        if (op == null) {
+            return null;
+        }
+        switch (op) {
+            case SUM:
+                return new AggregatingStateDescriptor<
+                        Tuple5<String, String, String, Double, Long>,
+                        SumAccumulator,
+                        Tuple5<String, String, String, Double, Long>>(
+                        "efficientSum", new SumAggregationFunction(), SumAccumulator.class);
+            case AVERAGE:
+                return new AggregatingStateDescriptor<
+                        Tuple5<String, String, String, Double, Long>,
+                        AverageAccumulator,
+                        Tuple5<String, String, String, Double, Long>>(
+                        "efficientAverage",
+                        new AverageAggregationFunction(),
+                        AverageAccumulator.class);
+            case MEDIAN_DOUBLE_HEAP:
+                return new AggregatingStateDescriptor<
+                        Tuple5<String, String, String, Double, Long>,
+                        MedianDoubleHeapAccumulator,
+                        Tuple5<String, String, String, Double, Long>>(
+                        "efficientMedianDoubleHeap",
+                        new MedianDoubleHeapAggregationFunction(),
+                        MedianDoubleHeapAccumulator.class);
+            case MEDIAN_RED_BLACK:
+                return new AggregatingStateDescriptor<
+                        Tuple5<String, String, String, Double, Long>,
+                        MedianRedBlackAccumulator,
+                        Tuple5<String, String, String, Double, Long>>(
+                        "efficientMedianRedBlack",
+                        new MedianRedBlackAggregationFunction(),
+                        MedianRedBlackAccumulator.class);
+            case MEDIAN_SKIP_LIST:
+                return new AggregatingStateDescriptor<
+                        Tuple5<String, String, String, Double, Long>,
+                        MedianSkipListAccumulator,
+                        Tuple5<String, String, String, Double, Long>>(
+                        "efficientMedianSkipList",
+                        new MedianSkipListAggregationFunction(),
+                        MedianSkipListAccumulator.class);
+            case MEDIAN_VEB:
+                return new AggregatingStateDescriptor<
+                        Tuple5<String, String, String, Double, Long>,
+                        VEBAccumulator,
+                        Tuple5<String, String, String, Double, Long>>(
+                        "efficientMedianVEB", new VEBAggregationFunction(), VEBAccumulator.class);
+            case STANDARD_DEVIATION:
+                return new AggregatingStateDescriptor<
+                        Tuple5<String, String, String, Double, Long>,
+                        STDAccumulator,
+                        Tuple5<String, String, String, Double, Long>>(
+                        "efficientSTD", new STDAggregationFunction(), STDAccumulator.class);
+            default:
+                throw new UnsupportedOperationException(
+                        "Unsupported EfficientSWAG operator: " + op);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void emitSWAGContents(W window) throws Exception {
+        swagWindowState.setCurrentNamespace(window);
+        ACC contents = swagWindowState.get();
+        if (contents != null) {
+            timestampedCollector.setAbsoluteTimestamp(window.maxTimestamp());
+            processContext.window = window;
+            timestampedCollector.collect((OUT) contents);
+        }
+    }
+
+    private void clearSWAGState(W window) {
+        swagWindowState.setCurrentNamespace(window);
+        swagWindowState.clear();
     }
 
     /**

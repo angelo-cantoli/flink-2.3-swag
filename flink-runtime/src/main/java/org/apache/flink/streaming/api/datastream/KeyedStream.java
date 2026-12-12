@@ -35,6 +35,7 @@ import org.apache.flink.api.java.typeutils.ObjectArrayTypeInfo;
 import org.apache.flink.api.java.typeutils.PojoTypeInfo;
 import org.apache.flink.api.java.typeutils.TupleTypeInfoBase;
 import org.apache.flink.api.java.typeutils.TypeExtractor;
+import org.apache.flink.efficientswag.Enumerators;
 import org.apache.flink.runtime.asyncprocessing.operators.AsyncKeyedProcessOperator;
 import org.apache.flink.runtime.asyncprocessing.operators.AsyncStreamFlatMap;
 import org.apache.flink.runtime.asyncprocessing.operators.co.AsyncIntervalJoinOperator;
@@ -55,12 +56,15 @@ import org.apache.flink.streaming.api.operators.co.IntervalJoinOperator;
 import org.apache.flink.streaming.api.transformations.OneInputTransformation;
 import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.streaming.api.transformations.ReduceTransformation;
+import org.apache.flink.streaming.api.windowing.assigners.EfficientSWAGSlidingEventTimeWindows;
+import org.apache.flink.streaming.api.windowing.assigners.EfficientSWAGSlidingProcessingTimeWindows;
 import org.apache.flink.streaming.api.windowing.assigners.GlobalWindows;
 import org.apache.flink.streaming.api.windowing.assigners.WindowAssigner;
 import org.apache.flink.streaming.api.windowing.evictors.CountEvictor;
 import org.apache.flink.streaming.api.windowing.triggers.CountTrigger;
 import org.apache.flink.streaming.api.windowing.triggers.PurgingTrigger;
 import org.apache.flink.streaming.api.windowing.windows.GlobalWindow;
+import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
 import org.apache.flink.streaming.api.windowing.windows.Window;
 import org.apache.flink.streaming.runtime.partitioner.KeyGroupStreamPartitioner;
 import org.apache.flink.streaming.runtime.partitioner.StreamPartitioner;
@@ -705,6 +709,35 @@ public class KeyedStream<T, KEY> extends DataStream<T> {
     public <W extends Window> WindowedStream<T, KEY, W> window(
             WindowAssigner<? super T, W> assigner) {
         return new WindowedStream<>(this, assigner);
+    }
+
+    /**
+     * Windows this {@code KeyedStream} into EfficientSWAG sliding event-time windows using the
+     * specified incremental aggregation operator.
+     */
+    @PublicEvolving
+    public WindowedStream<T, KEY, TimeWindow> swagEventTimeWindow(
+            Duration size, Duration slide, Enumerators.Operator operator) {
+        return window(EfficientSWAGSlidingEventTimeWindows.of(size, slide, operator));
+    }
+
+    /**
+     * Windows this {@code KeyedStream} into EfficientSWAG sliding processing-time windows using the
+     * specified incremental aggregation operator.
+     */
+    @PublicEvolving
+    public WindowedStream<T, KEY, TimeWindow> swagProcessingTimeWindow(
+            Duration size, Duration slide, Enumerators.Operator operator) {
+        return window(EfficientSWAGSlidingProcessingTimeWindows.of(size, slide, operator));
+    }
+
+    /**
+     * Convenience overload for EfficientSWAG sliding event-time windows.
+     */
+    @PublicEvolving
+    public WindowedStream<T, KEY, TimeWindow> timeWindow(
+            Duration size, Duration slide, Enumerators.Operator operator) {
+        return swagEventTimeWindow(size, slide, operator);
     }
 
     // ------------------------------------------------------------------------

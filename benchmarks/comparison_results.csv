@@ -1,0 +1,11 @@
+dataset,size_ms,slide_ms,operator,windows_checked,polyflow_inner_ms,polyflow_proc_ms,flink_net_runtime_ms,flink_proc_ms,status,error_count
+small_monotonic,2500,500,MEDIAN_DOUBLE_HEAP,26,180,291.3,758,3739.6,PASS,0
+small_monotonic,2500,500,MEDIAN_SKIP_LIST,26,146,227.1,658,3477.7,PASS,0
+random_uniform,2000,500,MEDIAN_DOUBLE_HEAP,264,218,309.6,754,3569.3,PASS,0
+random_uniform,2000,500,MEDIAN_SKIP_LIST,264,227,322.4,734,3396.5,PASS,0
+random_uniform,5000,1000,MEDIAN_DOUBLE_HEAP,141,208,283.0,842,3587.3,PASS,0
+random_uniform,5000,1000,MEDIAN_SKIP_LIST,141,225,322.9,728,3461.2,PASS,0
+duplicates_negatives,2000,500,MEDIAN_DOUBLE_HEAP,206,211,293.0,780,3513.9,PASS,0
+duplicates_negatives,2000,500,MEDIAN_SKIP_LIST,206,239,335.5,752,3564.3,PASS,0
+sparse_gaps,2000,500,MEDIAN_DOUBLE_HEAP,31,180,253.8,840,5083.8,PASS,0
+sparse_gaps,2000,500,MEDIAN_SKIP_LIST,31,200,338.4,826,4107.7,PASS,0
