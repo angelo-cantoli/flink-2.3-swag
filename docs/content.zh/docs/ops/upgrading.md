@@ -1,0 +1,595 @@
+---
+title: "升级应用程序和 Flink 版本"
+weight: 10
+type: docs
+aliases:
+  - /zh/ops/upgrading.html
+---
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+# 升级应用程序和 Flink 版本
+
+Flink DataStream 程序通常设计为长时间运行，例如数周、数月甚至数年。与所有长时间运行的服务一样，Flink 流式应用程序需要维护，包括修复错误、实施改进或将应用程序迁移到更高版本的 Flink 集群。
+
+本文档介绍了如何更新 Flink 流式应用程序以及如何将正在运行的流式应用程序迁移到不同的 Flink 集群。
+
+## API compatibility guarantees
+
+The classes & methods of the Java APIs that are intended for users are annotated with the following stability annotations:
+* `Public`
+* `PublicEvolving`
+* `Experimental`
+
+{{< hint info>}}
+Annotations on a class also apply to all members of that class, unless otherwise annotated.
+{{< /hint >}}
+
+Any API without such an annotation is considered internal to Flink, with no guarantees being provided.
+
+An API that is `source` compatible means that code **written** against the API will continue to **compile** against a later version.  
+An API that is `binary` compatible means that code **compiled** against the API will continue to **run** against a later version.
+
+This table lists the `source` / `binary` compatibility guarantees for each annotation when upgrading to a particular release:
+
+|    Annotation    | Major release<br>(Source / Binary) | Minor release<br>(Source / Binary) | Patch release<br>(Source / Binary) |
+|:----------------:|:----------------------------------:|:----------------------------------:|:----------------------------------:|
+|     `Public`     |    {{< xmark >}}/{{< xmark >}}     |    {{< check >}}/{{< xmark >}}     |    {{< check >}}/{{< check >}}     |
+| `PublicEvolving` |    {{< xmark >}}/{{< xmark >}}     |    {{< xmark >}}/{{< xmark >}}     |    {{< check >}}/{{< check >}}     |
+|  `Experimental`  |    {{< xmark >}}/{{< xmark >}}     |    {{< xmark >}}/{{< xmark >}}     |    {{< xmark >}}/{{< xmark >}}     |
+
+{{< hint info >}}
+{{< label Example >}}  
+Code written against a `PublicEvolving` API in 1.15.2 will continue to run in 1.15.3, without having to recompile the code.  
+That same code would have to be recompiled when upgrading to 1.16.0 though.
+{{< /hint >}}
+
+## 重启流式应用程序
+
+升级流式应用程序或将应用程序迁移到不同集群的操作线基于 Flink 的 [Savepoint]({{< ref "docs/ops/state/savepoints" >}}) 功能。Savepoint 是应用程序在特定时间点的状态的一致快照。
+有两种方法可以从正在运行的流应用程序中获取 savepoint。
+* 获取 Savepoint 并继续处理。
+```bash
+> ./bin/flink savepoint <jobID> [ Savepoint 的路径]
+```
+建议定期获取 Savepoint ，以便能够从之前的时间点重新启动应用程序。
+
+如果你想使用detach模式触发 Savepoint，只需添加选项`-detached`。
+
+* 作获取 Savepoint 并停止应用程序。
+```bash
+> ./bin/flink cancel -s [ Savepoint 的路径] <jobID>
+```
+这意味着应用程序在 Savepoint 完成后立即取消，即在 Savepoint 之后不进行其他 checkpoint。
+
+给定从应用程序获取的 Savepoint ，可以从该 Savepoint 启动相同或兼容的应用程序（请参阅下面的 [应用程序状态兼容性](#application-state-compatibility) 部分）。从 Savepoint 启动应用程序意味着其算子的状态被初始化为 Savepoint 中保存的算子状态。这是通过使用 Savepoint 启动应用程序来完成的。
+```bash
+> ./bin/flink run -d -s [ Savepoint 的路径] ~/application.jar
+```
+ 
+已启动应用程序的算子在获取 Savepoint 时使用原始应用程序（即获取 Savepoint 的应用程序）的算子状态进行初始化。启动的应用程序从此时开始继续处理。
+
+**Note**: 即使 Flink 始终如一地恢复应用程序的状态，它也无法恢复对外部系统的写入。如果您从未停止应用程序的 Savepoint 恢复，这可能是一个问题。在这种情况下，应用程序可能在获取 Savepoint 后发出了数据。重新启动的应用程序可能（取决于您是否更改了应用程序逻辑）再次发出相同的数据。根据 `SinkFunction` 和存储系统，此行为的确切效果可能会有很大不同。在向 Cassandra 等键值存储进行幂等写入的情况下，发出两次的数据可能没问题，但在追加到 Kafka 等持久日志的情况下会出现问题。在任何情况下，您都应该仔细检查和测试重新启动的应用程序的行为。
+
+## 应用程序状态兼容性
+
+当升级应用程序以修复错误或改进应用程序时，通常目标是在保留其状态的同时替换正在运行的应用程序的应用程序逻辑。我们通过从原始应用程序获取的 Savepoint 启动升级的应用程序来做到这一点。但是，这只有在两个应用程序状态兼容的情况下才有效，这意味着升级应用程序的算子能够使用原始应用程序的算子的状态初始化他们的状态。
+
+在本节中，我们将讨论如何修改应用程序以保持状态兼容。
+
+### DataStream API
+
+#### 匹配算子状态
+
+当应用程序从 Savepoint 重新启动时，Flink 会将 Savepoint 中存储的算子状态与已启动应用程序的有状态算子进行匹配。匹配是基于算子 ID 完成的，算子 ID 也存储在 Savepoint 中。每个算子都有一个默认 ID，该 ID 源自算子在应用程序算子拓扑中的位置。因此，未修改的应用程序始终可以从其自己的 Savepoint 之一重新启动。但是，如果应用程序被修改，运营商的默认 ID 可能会发生变化。因此，只有明确指定了算子 ID，才能从 Savepoint 启动修改后的应用程序。为算子分配 ID 非常简单，使用 uid(String) 方法完成，如下所示：
+
+```java
+DataStream<String> mappedEvents = event
+  .map(new MyStatefulMapFunc()).uid("mapper-1");
+```
+
+**Note:** 由于 Savepoint 中存储的算子 ID 和要启动的应用程序中的算子 ID 必须相等，因此强烈建议为将来可能升级的应用程序的所有算子分配唯一 ID。此建议适用于所有算子，即有和没有明确声明算子状态的算子，因为某些算子具有用户不可见的内部状态。在没有分配算子 ID 的情况下升级应用程序要困难得多，并且只能通过使用 `setUidHash()` 方法的低级解决方法来实现。
+
+**Important:** 从 1.3.x 开始，链中的算子也是一样。
+
+默认情况下， Savepoint 中存储的所有状态都必须与启动应用程序的算子匹配。但是，当从 Savepoint 启动应用程序时，用户可以明确同意跳过（从而丢弃）无法与算子匹配的状态。在 Savepoint 中未找到状态的有状态算子将使用其默认状态进行初始化。用户可以通过调用 `ExecutionConfig#disableAutoGeneratedUIDs` 来强制执行最佳实践，如果任何算子不包含自定义唯一 ID，则作业提交将失败。
+
+#### 有状态的算子和用户函数
+
+升级应用程序时，用户功能和算子可以自由修改，有一个限制。无法更改算子状态的数据类型。这很重要，因为 Savepoint 的状态（当前）在加载到算子之前不能转换为不同的数据类型。因此，在升级应用程序时更改算子状态的数据类型会破坏应用程序状态的一致性，并防止升级后的应用程序从 Savepoint 重新启动。
+
+算子状态可以是用户定义的或内部的。
+
+* **用户自定义算子状态：** 在具有用户定义算子状态的函数中，状态的类型由用户明确定义。尽管无法更改算子状态的数据类型，但克服此限制的解决方法可以是定义具有不同数据类型的第二个状态，并实现将状态从原始状态迁移到新状态的逻辑。这种方法需要良好的迁移策略和对 [key-partitioned state]({{< ref "docs/dev/datastream/fault-tolerance/state" >}}) 行为的深刻理解。
+
+* **内部算子状态：** 诸如窗口或连接算子之类的算子持有不向用户公开的内部算子状态。对于这些算子，内部状态的数据类型取决于算子的输入或输出类型。因此，更改相应的输入或输出类型会破坏应用程序状态的一致性并阻止升级。下表列出了具有内部状态的算子，并显示了状态数据类型与其输入和输出类型的关系。对于应用于 Keyed Stream 的算子，键类型 (KEY) 也始终是状态数据类型的一部分。
+
+| 算子                                                 | 内部算子状态的数据类型                   |
+|:----------------------------------------------------|:-------------------------------------|
+| ReduceFunction[IOT]                                 | IOT (输入输出类型) [, KEY]  |
+| WindowFunction[IT, OT, KEY, WINDOW]                 | IT (输入类型), KEY                 |
+| AllWindowFunction[IT, OT, WINDOW]                   | IT (输入类型)                      |
+| JoinFunction[IT1, IT2, OT]                          | IT1, IT2 (1. 和 2. 输入的类型), KEY |
+| CoGroupFunction[IT1, IT2, OT]                       | IT1, IT2 (1. 和 2. 输入的类型), KEY |
+| 内置聚合 (sum, min, max, minBy, maxBy)                | 输入类型 [, KEY]                   |
+
+#### 应用拓扑
+
+除了改变一个或多个现有算子的逻辑外，还可以通过改变应用程序的拓扑结构来升级应用程序，即添加或删除算子、改变算子的并行度或修改算子链接行为。
+
+通过更改拓扑来升级应用程序时，需要考虑一些事项以保持应用程序状态的一致性。
+
+* **添加或删除无状态算子：** 除非是以下情况之一，否则这没有问题。
+* **添加有状态算子：** 除非它接管另一个算子的状态，否则算子的状态将使用默认状态进行初始化。
+* **移除一个有状态的算子：** 除非另一个算子接手，否则已移除算子的状态将丢失。启动升级后的应用程序时，您必须明确同意丢弃该状态。
+* **改变算子的输入输出类型：** 在具有内部状态的算子之前或之后添加新算子时，您必须确保不修改有状态算子的输入或输出类型以保留内部算子状态的数据类型（详见上文）。
+* **更改算子链接：** 算子可以链接在一起以提高性能。从 1.3.x 之后的 Savepoint 恢复时，可以在保持状态一致性的同时修改链。有可能会破坏链，从而将有状态的算子移出链。还可以将新的或现有的有状态算子附加或注入到链中，或者修改链中的算子顺序。但是，当将 Savepoint 升级到 1.3.x 时，最重要的是拓扑在链接方面没有改变。应为链中的所有算子分配一个 ID，如上面 [匹配算子状态](#matching-operator-state) 部分所述。
+
+### Table API & SQL
+
+For Table API & SQL programs, the table planner decides the operator topology and how each operator
+stores its state. What you can change while keeping the state depends on what changes: the Flink
+version, the query, or a [process table function (PTF)]({{< ref "docs/dev/table/functions/ptfs" >}})
+that the query calls.
+
+#### Upgrading the Flink Version
+
+A savepoint contains the state of each operator, but not the operators themselves. A DataStream
+program builds the same operators again from its code when it restarts. A SQL script or a Table API
+program contains only the query: the planner, which is part of Flink and not of your JAR, turns it
+into operators again on every start. A newer Flink version can plan the same query differently, for
+example because of new optimizer rules or a new version of an operator, and the state in the
+savepoint then doesn't match the new operators.
+
+A [compiled plan]({{< ref "docs/concepts/sql-table-concepts/compiled_plan" >}})
+stores the result of the planning: the execution nodes of the pipeline with their IDs and versions.
+A newer Flink version runs the plan as it is, as long as it still supports the versions of the
+execution nodes in the plan, so that the operators find their state in the savepoint.
+`COMPILE AND EXECUTE PLAN` compiles the plan only if the file doesn't exist yet, and otherwise runs
+the plan from the file. Run the same statement on every Flink version:
+
+{{< tabs "upgrade-with-compiled-plan" >}}
+{{< tab "SQL CLI" >}}
+```sql
+-- 1. When you first deploy the job: create the tables and register the functions
+--    that the query uses, then run
+COMPILE AND EXECUTE PLAN 's3://my-bucket/plans/my-job.json' FOR
+INSERT INTO sink
+SELECT * FROM MyPtf(input => TABLE src PARTITION BY user_id, uid => 'my-ptf');
+
+-- 2. Before the upgrade, stop the job with a savepoint. SHOW JOBS lists the job ID,
+--    and STOP JOB prints the path of the savepoint.
+SET 'execution.checkpointing.savepoint-dir' = 's3://my-bucket/savepoints';
+STOP JOB '<job_id>' WITH SAVEPOINT;
+
+-- 3. On the new Flink version: create the same tables and register the same functions,
+--    set the savepoint from step 2, and run the same statement.
+SET 'execution.state-recovery.path' = 's3://my-bucket/savepoints/savepoint-...';
+COMPILE AND EXECUTE PLAN 's3://my-bucket/plans/my-job.json' FOR
+INSERT INTO sink
+SELECT * FROM MyPtf(input => TABLE src PARTITION BY user_id, uid => 'my-ptf');
+-- The setting applies to every later job of the session.
+RESET 'execution.state-recovery.path';
+```
+{{< /tab >}}
+{{< tab "Java" >}}
+```java
+TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+tEnv.executeSql("CREATE TABLE src (...) WITH (...)");
+tEnv.executeSql("CREATE TABLE sink (...) WITH (...)");
+tEnv.createTemporarySystemFunction("MyPtf", MyPtf.class);
+
+tEnv.executeSql(
+        "COMPILE AND EXECUTE PLAN 's3://my-bucket/plans/my-job.json' FOR "
+                + "INSERT INTO sink "
+                + "SELECT * FROM MyPtf(input => TABLE src PARTITION BY user_id, uid => 'my-ptf')");
+```
+
+Instead of a file, the plan can also be part of the JAR of the job. Compile it once, for example with
+`tEnv.compilePlanSql("INSERT INTO ...").writeToFile(...)`, add the file to the resources of the
+project, and run it with:
+
+```java
+String plan;
+try (InputStream in = MyJob.class.getResourceAsStream("/plans/my-job.json")) {
+    plan = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+}
+tEnv.loadPlan(PlanReference.fromJsonString(plan)).execute();
+```
+
+Before the upgrade, stop the job with a savepoint, and start the same JAR on the new Flink version
+from it:
+
+```bash
+$ ./bin/flink stop --savepointPath s3://my-bucket/savepoints <job_id>
+$ ./bin/flink run --fromSavepoint s3://my-bucket/savepoints/savepoint-... my-job.jar
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+Keep the plan file as long as the job runs. Don't delete it, and don't compile the plan again for an
+upgrade. A new compilation can plan the query differently, and the operator IDs it assigns can
+differ from the ones in the savepoint.
+
+Before you run the plan on the new version, create its temporary tables and functions again. Flink
+guarantees that a plan runs after an upgrade by one minor version, and its tests also run older
+plans. See [Compiled Plans]({{< ref "docs/concepts/sql-table-concepts/compiled_plan" >}}) for older plans, what a
+plan stores, and what can't be compiled.
+
+Without a compiled plan, a restore after a version upgrade can work, but there is no guarantee. This
+also applies to a patch release, for example from 2.2.0 to 2.2.1: it doesn't add new versions of
+execution nodes, but it can change the plan of a query, for example to fix a bug.
+
+##### Jobs That Run Without a Compiled Plan
+
+The operator IDs of a job that runs from a compiled plan differ from the IDs of the same job without
+one, except for the state of PTFs. A savepoint of a job without a compiled plan therefore doesn't
+restore into the same job from a compiled plan: the restore fails on the sources and the other
+stateful operators. That's why you compile the plan when you first deploy the job. For a job that
+already runs without one, there are two options:
+
+1. **Upgrade without a compiled plan.** Stop the job with a savepoint, and start the same SQL
+   statement or JAR on the new Flink version from it, with `execution.state-recovery.path` or
+   `--fromSavepoint` as above. This works only if the new version plans the query the same way.
+   Test it first: start the job on the new version from a copy of the savepoint in a test
+   environment, with sinks that don't write to production, and check its results. If the new
+   version plans the query differently, the restore fails, for example with
+   `Cannot map checkpoint/savepoint state for operator ...`. Keep the job on the current version
+   until the test passes; the savepoint stays valid.
+2. **Move the job to a compiled plan.** This keeps the state of the PTFs only. All other stateful
+   operators, such as joins and aggregations, start with empty state, and each source starts from
+   its configured start position. Use it only if that state can be dropped, for example for a job
+   that reads a source, calls a PTF, and writes to a sink. Do it on the current Flink version, as a
+   separate step before the upgrade: set the start position of each source (see the warning in the
+   next section), start the job with `COMPILE AND EXECUTE PLAN` from the savepoint, and allow Flink
+   to skip the state that it can't map with `--allowNonRestoredState` (in SQL:
+   `SET 'execution.state-recovery.ignore-unclaimed-state' = 'true'`). From then on, upgrade with the
+   compiled plan.
+
+#### Changing the Query
+
+When a job starts from a savepoint, Flink matches the state in the savepoint to the operators of the
+job by operator ID. In a Table API or SQL program, only PTFs have an ID that you control:
+
+* **PTFs:** Flink restores the state of a PTF by its `uid` argument. Set the `uid` explicitly, and
+  don't change it. Without it, the name of the function is used, and renaming the function then
+  loses the state. See
+  [Query Evolution with UIDs]({{< ref "docs/dev/table/functions/ptfs" >}}#query-evolution-with-uids).
+* **All other operators**, such as sources, sinks, joins, and aggregations, get their IDs from the
+  planner. A job that runs from a compiled plan uses the IDs in the plan. Without a plan, the IDs
+  are derived from the topology of the job and change when the topology changes. The state of a
+  source is its read position.
+
+These changes keep the state of a PTF:
+
+* Filters and projections before or after the PTF.
+* A different sink with the same schema.
+* Different options of the source table, as long as its schema stays the same.
+* A different name of the function, as long as the `uid` stays the same.
+
+These changes fail the restore or lose the state of the PTF:
+
+* **A different or removed `uid`:** The restore fails with
+  `Cannot map checkpoint/savepoint state for operator ...`.
+* **A different `PARTITION BY` clause:** The PTF stores its state per key. If the types of the key
+  change, the restore fails with `The new key serializer ... must be compatible`. If the types stay
+  the same, the job restores without an error, but the state belongs to the old keys and each new
+  key starts with empty state.
+
+Changing the `uid` of one PTF resets the state of that PTF only. For example, a job calls two PTFs:
+
+```sql
+EXECUTE STATEMENT SET
+BEGIN
+  INSERT INTO totals SELECT * FROM Totals(input => TABLE orders PARTITION BY user_id, uid => 'totals');
+  INSERT INTO alerts SELECT * FROM Alerts(input => TABLE orders PARTITION BY user_id, uid => 'alerts');
+END;
+```
+
+To start `Alerts` with empty state and keep the state of `Totals`, stop the job with a savepoint as
+in step 2 of [Upgrading the Flink Version](#upgrading-the-flink-version), change the `uid` of
+`Alerts`, and allow Flink to skip the state that it stored for `alerts`:
+
+```sql
+SET 'execution.state-recovery.path' = 's3://my-bucket/savepoints/savepoint-...';
+SET 'execution.state-recovery.ignore-unclaimed-state' = 'true';
+EXECUTE STATEMENT SET
+BEGIN
+  INSERT INTO totals SELECT * FROM Totals(input => TABLE orders PARTITION BY user_id, uid => 'totals');
+  INSERT INTO alerts SELECT * FROM Alerts(input => TABLE orders PARTITION BY user_id, uid => 'alerts-v2');
+END;
+RESET 'execution.state-recovery.path';
+RESET 'execution.state-recovery.ignore-unclaimed-state';
+```
+
+`Totals` keeps its state. Without `ignore-unclaimed-state`, the restore fails with
+`Cannot map checkpoint/savepoint state for operator ...`.
+
+The state of the other operators is kept only if their IDs stay the same. For example, without a
+compiled plan, adding an `INSERT` statement to a statement set changes the ID of a source that both
+statements read.
+
+A compiled plan pins the query. `COMPILE AND EXECUTE PLAN` doesn't use a changed statement as long
+as the plan file exists. To change the query of a job that runs from a compiled plan, compile the
+changed statement to a new file and run that file from the savepoint.
+
+{{< hint warning >}}
+When you use `--allowNonRestoredState` (in SQL: `execution.state-recovery.ignore-unclaimed-state`)
+and it skips the state of a source, the source starts from its configured start position. It can
+then read records again that the PTF has already processed, and the restored state of the PTF counts
+these records twice. Before you skip the state of a source, set its start position so that it
+continues where the old job stopped, for example with a timestamp or the offsets of a consumer
+group.
+{{< /hint >}}
+
+#### Changing a Process Table Function
+
+You can change the logic of a PTF without losing its state. Flink restores each state entry of a PTF
+by its name, and the state entry must keep its data type. Set the name of every state entry that you
+want to keep explicitly with `@StateHint(name = "...")`. Otherwise, the name is the name of the
+parameter of the `eval` method.
+
+| Change to the PTF                                                             | Result |
+|:------------------------------------------------------------------------------|:-------|
+| Change the logic only                                                         | Compatible. |
+| Add a state entry                                                             | Compatible. The new state entry starts empty. |
+| Remove a state entry                                                          | Compatible. Its state is no longer read. |
+| Change the order of the state parameters                                      | Compatible. |
+| Rename a state entry                                                          | Not compatible. The state entry starts empty, without an error. |
+| Add, change, or remove a TTL with `@StateHint(ttl = "...")`                   | Compatible. Switching to or from `ttl = "0"` migrates the state when the job restores. |
+| Add, remove, or change the type of a field of a POJO or `Row` state entry     | Not compatible. The restore fails with a `StateMigrationException`. A `transient` field counts as removed. |
+| Rename a field of a POJO, or change the order of its fields or of the parameters of its constructor | Not safe. The restore can succeed and assign values to the wrong fields, without an error. |
+| Change a `ListView` or `MapView` to a POJO field                              | Not compatible. The restore fails. |
+| Add an optional argument or an output column                                  | Compatible without a compiled plan. A compiled plan stores the signature of the call, so the job needs a new plan, see [Changing the Query](#changing-the-query). |
+
+To change the data type of a state entry, add a new state entry with the new type and move the data
+from the old state entry to the new one in the `eval` method.
+
+To test that a change keeps the state, take a savepoint of the current job in a test environment and
+start the changed job from it.
+
+#### Parallelism
+
+You can change the parallelism of a Table API or SQL job between a savepoint and a restore, with or
+without a compiled plan. Keep the maximum parallelism the same.
+
+## 升级 Flink 框架版本
+
+本节介绍跨版本升级 Flink 以及在版本之间迁移作业的一般方法。
+
+简而言之，此过程包括 2 个基本步骤：
+
+1. 在以前的旧 Flink 版本中为您要迁移的作业创建一个 Savepoint 。
+2. 在新的 Flink 版本下从之前使用的 Savepoint 恢复您的工作。
+
+除了这两个基本步骤之外，还可能需要一些额外的步骤，具体取决于您想要更改 Flink 版本的方式。
+在本指南中，我们区分了两种跨 Flink 版本升级的方法：
+就地升级和卷影副本升级。
+
+对于**就地更新**，在获取 Savepoint 后，您需要：
+
+  1. 停止/取消所有正在运行的作业。
+  2. 关闭运行旧 Flink 版本的集群。
+  3. 将 Flink 升级到集群上的较新版本。
+  4. 在新版本下重启集群。
+
+对于**卷影副本**，您需要：
+
+  1. 在从 Savepoint 恢复之前，除了旧的 Flink 安装之外，设置新的 Flink 版本的新安装。
+  2. 使用新的 Flink 安装从 Savepoint 恢复。
+  3. 如果一切正常，停止并关闭旧的 Flink 集群。
+
+在下文中，我们将首先介绍成功进行作业迁移的先决条件，
+然后详细介绍我们之前概述的步骤。
+
+#### 前提条件
+
+在开始迁移之前，请检查您尝试迁移的作业是否遵循 [savepoints]({{< ref "docs/ops/state/savepoints" >}}) 
+的最佳实践。
+
+特别是，我们建议您检查是否为您的工作中的算子设置了明确的 `uid`。
+
+这是一个**软**前提，如果您忘记分配 `uid`，恢复**应该**仍然有效。
+如果您遇到这种情况不起作用，您可以调用 `setUidHash(String hash)` **手动**将以前 Flink 版本中生成的遗留顶点 ID 
+添加到您的作业中。对于每个算子（在算子链中：仅头部算子）
+，您必须分配 32 个字符的十六进制字符串，
+表示您可以在 web ui 或日志中看到的算子的哈希值。
+
+除了算子 uid，目前作业迁移还有两个**硬性**前提条件会导致迁移失败：
+
+1. RocksDB不支持迁移 `semi-asynchronous` 模式 Checkpoint 的状态。如果您的旧作业使用此模式，您仍然可以将作业更改为使用 
+`fully-asynchronous` 模式，然后再将 Savepoint 用作迁移的基础。
+
+2. 另一个**重要**的先决条件是所有 Savepoint 数据必须可以从新安装的相同（绝对）路径下访问。
+这还包括访问从 Savepoint 文件内部引用的任何其他文件
+（状态后端快照的输出），
+包括但不限于使用 
+[State Processor API]({{< ref "docs/libs/state_processor_api" >}})。
+
+#### 第 1 步：使用 Savepoint 停止现有作业
+
+版本迁移的第一个主要步骤是获取 Savepoint 并停止
+在旧 Flink 版本上运行的作业。
+
+您可以使用以下命令执行此操作：
+
+```shell
+$ bin/flink stop [--savepointPath :savepointPath] :jobId
+```
+如果你想使用detach模式触发Savepoint，在命令行后添加选项`-detached`即可。
+
+更多详情，请阅读 [savepoint documentation]({{< ref "docs/ops/state/savepoints" >}}).
+
+#### 第 2 步：将您的集群更新到新的 Flink 版本。
+
+在这一步中，我们更新集群的框架版本。
+基本上意味着用新版本替换 Flink 安装的内容。
+此步骤可能取决于您在集群中运行 Flink 的方式（例如独立运行，...）。
+
+如果您对在集群中安装 Flink 不熟悉，请阅读 [deployment and cluster setup documentation]({{< ref "docs/deployment/resource-providers/standalone/overview" >}}).
+
+#### 第 3 步：从 Savepoint 恢复新 Flink 版本下的作业。
+
+作为作业迁移的最后一步，您从上面在更新的集群上采取的 Savepoint 恢复。
+您可以使用以下命令执行此操作：
+
+```shell
+$ bin/flink run -s :savepointPath [:runArgs]
+```
+
+更多详情，请查看[savepoint documentation]({{< ref "docs/ops/state/savepoints" >}}).
+
+## 兼容性速查表
+
+ Savepoint 在 Flink 版本之间是兼容的，如下表所示：
+
+***注意***：此处的“兼容”仅指 Savepoint 内部数据格式的兼容性，并不包含 SQL 算子或其他上层改动的兼容性。
+在实践中，只要 Flink SQL 语义没有发生变化，这种状态格式的兼容性通常也能保证作业级别的兼容性。
+
+<table class="table table-bordered" style="font-size:8pt">
+  <thead>
+    <tr>
+      <th class="text-left" style="width: 25%">创建于 \ 恢复于</th>
+      <th class="text-center">1.17.x</th>
+      <th class="text-center">1.18.x</th>
+      <th class="text-center">1.19.x</th>
+      <th class="text-center">1.20.x</th>
+      <th class="text-center" style="width: 50%">限制</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+          <td class="text-center"><strong>1.8.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+    </tr>
+    <tr>
+          <td class="text-center"><strong>1.9.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+    </tr>
+    <tr>
+          <td class="text-center"><strong>1.10.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+    </tr>
+    <tr>
+          <td class="text-center"><strong>1.11.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+    </tr>
+    <tr>
+          <td class="text-center"><strong>1.12.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+        </tr>
+    <tr>
+          <td class="text-center"><strong>1.13.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left">Don't upgrade from 1.12.x to 1.13.x with an unaligned checkpoint. Please use a savepoint for migrating.</td>
+        </tr>
+    <tr>
+          <td class="text-center"><strong>1.14.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+        </tr>
+    <tr>
+          <td class="text-center"><strong>1.15.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left">
+            For Table API: 1.15.0 and 1.15.1 generated non-deterministic UIDs for operators that 
+            make it difficult/impossible to restore state or upgrade to next patch version. A new 
+            table.exec.uid.generation config option (with correct default behavior) disables setting
+            a UID for new pipelines from non-compiled plans. Existing pipelines can set 
+            table.exec.uid.generation=ALWAYS if the 1.15.0/1 behavior was acceptable due to a stable
+            environment. See <a href="https://issues.apache.org/jira/browse/FLINK-28861">FLINK-28861</a>
+            for more information.
+          </td>
+        </tr>
+    <tr>
+          <td class="text-center"><strong>1.16.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+        </tr>
+    <tr>
+          <td class="text-center"><strong>1.17.x</strong></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+        </tr>
+    <tr>
+          <td class="text-center"><strong>1.18.x</strong></td>
+          <td class="text-center"></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+        </tr>
+    <tr>
+          <td class="text-center"><strong>1.19.x</strong></td>
+          <td class="text-center"></td>
+          <td class="text-center"></td>
+          <td class="text-center">O</td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+        </tr>
+    <tr>
+          <td class="text-center"><strong>1.20.x</strong></td>
+          <td class="text-center"></td>
+          <td class="text-center"></td>
+          <td class="text-center"></td>
+          <td class="text-center">O</td>
+          <td class="text-left"></td>
+        </tr>
+  </tbody>
+</table>
+
+请参考上一个版本的 [兼容性速查表](https://nightlies.apache.org/flink/flink-docs-release-1.18/zh/docs/ops/upgrading/#%e5%85%bc%e5%ae%b9%e6%80%a7%e9%80%9f%e6%9f%a5%e8%a1%a8)
+来查看 Flink 老版本的 savepoint 兼容性。
+
+{{< top >}}
